@@ -8,7 +8,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.magnetite_mobile_core.Accent
 import uniffi.magnetite_mobile_core.Archived
 import uniffi.magnetite_mobile_core.Device
 import uniffi.magnetite_mobile_core.DeviceTab
@@ -17,19 +20,29 @@ import uniffi.magnetite_mobile_core.Space
 import uniffi.magnetite_mobile_core.SyncException
 import uniffi.magnetite_mobile_core.cached
 import uniffi.magnetite_mobile_core.cachedArchive
+import uniffi.magnetite_mobile_core.addBookmark
 import uniffi.magnetite_mobile_core.addFavorite
 import uniffi.magnetite_mobile_core.exchange
 import uniffi.magnetite_mobile_core.forget
 import uniffi.magnetite_mobile_core.archiveClosed
 import uniffi.magnetite_mobile_core.forgetArchived
 import uniffi.magnetite_mobile_core.join as joinChain
+import uniffi.magnetite_mobile_core.moveFavorite
+import uniffi.magnetite_mobile_core.movePinned
+import uniffi.magnetite_mobile_core.moveSpace
+import uniffi.magnetite_mobile_core.newFolder
 import uniffi.magnetite_mobile_core.newSpace
 import uniffi.magnetite_mobile_core.pin
 import uniffi.magnetite_mobile_core.refresh
 import uniffi.magnetite_mobile_core.refreshArchive
 import uniffi.magnetite_mobile_core.remove
+import uniffi.magnetite_mobile_core.removeBookmark
+import uniffi.magnetite_mobile_core.removeFolder
+import uniffi.magnetite_mobile_core.removeSpace
 import uniffi.magnetite_mobile_core.rename
 import uniffi.magnetite_mobile_core.restore
+import uniffi.magnetite_mobile_core.setSpaceColor
+import uniffi.magnetite_mobile_core.setSpaceIcon
 import java.io.File
 import java.util.UUID
 
@@ -138,6 +151,11 @@ class Sync(context: Context) {
         return Device(id, deviceName)
     }
 
+    /** Held while the chain is written to (`exchange`). */
+    private val exchanging = Mutex()
+    /** The error the last exchange left: the next one that works clears it, and not another's. */
+    private var exchangeError: String? = null
+
     /**
      * Write the changes made here into the chain, and tell it which `tabs`
      * are open here. Returns the ids of the tabs another device took over;
@@ -148,12 +166,17 @@ class Sync(context: Context) {
         val code = secret.read() ?: return emptyList()
         val device = device()
         return try {
-            val taken = withContext(Dispatchers.IO) { exchange(server, code, device, tabs, dir) }
+            // One at a time: each writes the chain's next version, and those
+            // that ran at once would refuse each other.
+            val taken = exchanging.withLock { withContext(Dispatchers.IO) { exchange(server, code, device, tabs, dir) } }
+            if (lastError == exchangeError) lastError = null
+            exchangeError = null
             // What was written is no longer waiting.
             show()
             taken
         } catch (e: Exception) {
             lastError = text(e)
+            exchangeError = lastError
             emptyList()
         }
     }
@@ -166,11 +189,63 @@ class Sync(context: Context) {
     /** Make `url` a favorite of `space`'s profile. */
     suspend fun addFavorite(url: String, title: String, space: Space) = change { addFavorite(it, space.id, url, title) }
 
-    /** A new space after the others, with the desktop's default icon. */
-    suspend fun newSpace(title: String) = change { newSpace(it, title, null) }
+    /** Held while a space is made: the one that appeared is the one made. */
+    private val making = Mutex()
+
+    /**
+     * A new space after the others, with the desktop's default icon and
+     * colour unless others are given. Returns it; none when it could not be
+     * made. The core does not say which space it made: it is the last new
+     * one in the sidebar the change gave back.
+     */
+    suspend fun newSpace(title: String, icon: String? = null, accent: Accent? = null): Space? {
+        val made = making.withLock {
+            val before = sidebar?.spaces.orEmpty().map { it.id }.toSet()
+            change { newSpace(it, title, icon) }?.spaces?.lastOrNull { it.id !in before }
+        }
+        if (accent != null && made != null) setColor(accent, made.id)
+        return made
+    }
 
     /** Name the space, folder, pinned page or favorite `item` `title`. */
     suspend fun rename(item: String, title: String) = change { rename(it, item, title) }
+
+    /** Give space `space` the icon `icon`, one of the desktop's (`SpaceIcon`); none: no icon of its own. */
+    suspend fun setIcon(icon: String?, space: String) = change { setSpaceIcon(it, space, icon) }
+
+    /** Give space `space` the colour `accent`; none: no colour of its own. */
+    suspend fun setColor(accent: Accent?, space: String) = change { setSpaceColor(it, space, accent) }
+
+    /** Put space `space` before space `before`; last without one. */
+    suspend fun moveSpace(space: String, before: String?) = change { moveSpace(it, space, before) }
+
+    /**
+     * Delete space `space`: its pinned and Today tabs go to the archive, its
+     * bookmarks go with it. The chain's last space stays.
+     */
+    suspend fun removeSpace(space: String) = change { removeSpace(it, space) }
+
+    /** Put favorite `item` before favorite `before` among the favorites of all profiles; last without one. */
+    suspend fun moveFavorite(item: String, before: String?) = change { moveFavorite(it, item, before) }
+
+    /** A new folder named `title`, last in the pinned tree of `space`, or last in its folder `parent`. */
+    suspend fun newFolder(title: String, space: String, parent: String?) = change { newFolder(it, space, title, parent) }
+
+    /**
+     * Put pinned tab or folder `item` into folder `folder` of its space
+     * (none: the top of the pinned tree), before `before` there; last
+     * without one.
+     */
+    suspend fun movePinned(item: String, folder: String?, before: String?) = change { movePinned(it, item, folder, before) }
+
+    /** Remove folder `folder` of a pinned tree; what is in it stays where the folder was. */
+    suspend fun removeFolder(folder: String) = change { removeFolder(it, folder) }
+
+    /** Save `url` as a bookmark of `space`, first of its bookmarks. */
+    suspend fun addBookmark(url: String, title: String, space: Space) = change { addBookmark(it, space.id, url, title) }
+
+    /** Remove bookmark `item`, for good. */
+    suspend fun removeBookmark(item: String) = change { removeBookmark(it, item) }
 
     /** Unpin pinned page `item`, or remove favorite `item`. It goes to the archive. */
     suspend fun remove(item: String) = change { remove(it, item) }
@@ -206,15 +281,18 @@ class Sync(context: Context) {
     /**
      * Keep a change until it is written (`make` gets the core's folder) and
      * show the sidebar and archive with it; as `show`, not after leaving.
+     * Returns the sidebar with the change; none when it failed.
      */
-    private suspend fun change(make: (String) -> Sidebar?) {
+    private suspend fun change(make: (String) -> Sidebar?): Sidebar? {
         try {
             val (shown, closed) = withContext(Dispatchers.IO) { make(dir) to cachedArchive(dir) }
-            if (!joined) return
+            if (!joined) return null
             shown?.let { sidebar = it }
             archive = closed
+            return shown
         } catch (e: Exception) {
             lastError = text(e)
+            return null
         }
     }
 
